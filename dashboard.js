@@ -6,13 +6,46 @@
     - Handles NLP interactions
 */
 
+// ------------------------------------------------------------------
+// API CONFIGURATION (Local + Vercel/Render Split Hosting)
+// ------------------------------------------------------------------
+const LOCAL_BACKEND_URL = 'http://localhost:5003';
+const POLL_INTERVAL_MS = 100;
+const STREAM_BATCH_SIZE = 100;
+const OFFLINE_RETRY_MS = 3000;
+
+function resolveApiBaseUrl() {
+    const configured = (window.APP_CONFIG && window.APP_CONFIG.API_BASE_URL)
+        ? String(window.APP_CONFIG.API_BASE_URL).trim()
+        : '';
+    if (configured) {
+        return configured.replace(/\/+$/, '');
+    }
+
+    const host = window.location.hostname;
+    if (host === 'localhost' || host === '127.0.0.1' || window.location.protocol === 'file:') {
+        // When served directly by Flask on port 5003, use same-origin; otherwise point to localhost:5003
+        return window.location.port === '5003' ? '' : LOCAL_BACKEND_URL;
+    }
+
+    return '';
+}
+
+const API_BASE_URL = resolveApiBaseUrl();
+
+function apiUrl(path) {
+    return `${API_BASE_URL}${path}`;
+}
+
 const APP_STATE = {
     currentRole: 'plant-engineer',
     data: [], // Historical buffer for charts
     isPlaying: true,
     lastAnomalyScore: 0,
-    systemState: 'LEARNING', // LEARNING | NORMAL | WARNING | CRITICAL
-    streamInterval: null,
+    systemState: 'INITIALIZING', // INITIALIZING | LEARNING | NORMAL | ANOMALY | COMPLETED | OFFLINE
+    streamTimer: null,
+    isFetchingStep: false,
+    isFetchingDatasetInfo: false,
     backendOffline: false, // Track backend connection status
 
     // Dataset metadata
@@ -156,9 +189,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     setupRoleSwitching();
     // 2. Initialize Chat
     setupChat();
-    // 3. Fetch dataset info
+    // 3. Check backend health & fetch dataset info
+    await checkBackendHealth();
     await fetchDatasetInfo();
-    // 4. Start Live Streaming (Replacement for loadSensorData)
+    // 4. Start sequential live streaming
     startLiveStreaming();
 
     // Force Render
@@ -168,22 +202,65 @@ document.addEventListener('DOMContentLoaded', async () => {
     setInterval(fetchDatasetInfo, 5000);
 });
 
+async function checkBackendHealth() {
+    try {
+        const response = await fetch(apiUrl('/api/health'));
+        if (!response.ok) {
+            return false;
+        }
+        const health = await response.json();
+        APP_STATE.backendOffline = false;
+        if (health.total_records) {
+            ML_STATE.totalRecords = health.total_records;
+        }
+        return health.status === 'healthy';
+    } catch (error) {
+        console.warn('Backend health check failed:', error.message);
+        return false;
+    }
+}
+
+function scheduleNextPoll(delayMs) {
+    if (APP_STATE.streamTimer) {
+        clearTimeout(APP_STATE.streamTimer);
+        APP_STATE.streamTimer = null;
+    }
+    if (!APP_STATE.isPlaying || APP_STATE.systemState === 'COMPLETED') {
+        return;
+    }
+    APP_STATE.streamTimer = setTimeout(fetchLiveStep, delayMs);
+}
+
 async function startLiveStreaming() {
-    console.log("🚀 TURBO MODE: Starting High-Speed Data Stream (300ms)...");
-
-    // Initial fetch
+    if (APP_STATE.streamTimer) {
+        clearTimeout(APP_STATE.streamTimer);
+        APP_STATE.streamTimer = null;
+    }
+    APP_STATE.isPlaying = true;
+    console.log(`Starting sequential data stream (${POLL_INTERVAL_MS}ms)...`);
     await fetchLiveStep();
-
-    // Set interval for continuous updates (30ms for ultra-fast data loading)
-    if (APP_STATE.streamInterval) clearInterval(APP_STATE.streamInterval);
-    APP_STATE.streamInterval = setInterval(fetchLiveStep, 30);
 }
 
 async function fetchLiveStep() {
+    if (APP_STATE.isFetchingStep) {
+        return;
+    }
+    APP_STATE.isFetchingStep = true;
+    let nextDelay = POLL_INTERVAL_MS;
+
     try {
-        // 1. Fetch Live Data
-        const responseData = await fetch('/api/live-data');
-        if (!responseData.ok) throw new Error("Data API Offline");
+        // 1. Fetch Live Data (batched for fast loading with sequential 500ms polling)
+        const responseData = await fetch(apiUrl(`/api/live-data?batch=${STREAM_BATCH_SIZE}`));
+        if (!responseData.ok) {
+            let errMsg = `Data API Offline (HTTP ${responseData.status})`;
+            try {
+                const errBody = await responseData.json();
+                if (errBody && errBody.error) errMsg = errBody.error;
+            } catch (_) {
+                // Non-JSON error response (e.g., 404 HTML when API_BASE_URL is not configured)
+            }
+            throw new Error(errMsg);
+        }
         const data = await responseData.json();
 
         // Reset error state if connection was restored
@@ -206,22 +283,23 @@ async function fetchLiveStep() {
                 mlStatus.textContent = 'Active';
                 mlStatus.className = 'status-ok';
             }
+            fetchDatasetInfo();
         }
 
         // Handle Completion (dataset finished)
         if (data.status === 'COMPLETED') {
-            console.log("🏁 DATASET REPLAY COMPLETED - Stopping at record 2000");
-            if (APP_STATE.streamInterval) clearInterval(APP_STATE.streamInterval);
+            console.log(`🏁 DATASET REPLAY COMPLETED - Stopping at record ${data.total_records}`);
             APP_STATE.systemState = 'COMPLETED';
+            APP_STATE.isPlaying = false;
             updateMLStats(data);
+            fetchDatasetInfo();
 
-            // Render the final available state with last known values
             const lastData = APP_STATE.data.length > 0 ? APP_STATE.data[APP_STATE.data.length - 1] : data;
             updateViewComponents(lastData);
             return;
         }
 
-        // 2. Update App State (Task 3 & 6)
+        // 2. Update App State
         APP_STATE.lastAnomalyScore = data.reconstruction_error || 0;
         APP_STATE.systemState = data.status;
 
@@ -248,7 +326,7 @@ async function fetchLiveStep() {
             document.getElementById('current-time').innerText = data.timestamp;
         }
 
-        // Update Sidebar Status (Task 8)
+        // Update Sidebar Status
         const streamEl = document.getElementById('sidebar-stream-status');
         if (streamEl) {
             streamEl.innerText = data.status === 'OFFLINE' ? 'Offline' : 'Live';
@@ -261,15 +339,28 @@ async function fetchLiveStep() {
             mlEl.className = data.status === 'ANOMALY' ? 'status-err' : 'status-ok';
         }
 
-        // 3. Fetch System Health (Task 8 & 9)
-        const responseHealth = await fetch('/api/system-health');
-        if (responseHealth.ok) {
-            const health = await responseHealth.json();
+        // 5. Update System Health (embedded in /api/live-data to avoid an extra round-trip)
+        if (data.system_health) {
             if (document.getElementById('inference-latency')) {
-                document.getElementById('inference-latency').innerText = health.inference_latency_ms;
+                document.getElementById('inference-latency').innerText = data.system_health.inference_latency_ms;
             }
             if (document.getElementById('memory-usage')) {
-                document.getElementById('memory-usage').innerText = health.memory_usage_mb;
+                document.getElementById('memory-usage').innerText = data.system_health.memory_usage_mb;
+            }
+        } else {
+            try {
+                const responseHealth = await fetch(apiUrl('/api/system-health'));
+                if (responseHealth.ok) {
+                    const health = await responseHealth.json();
+                    if (document.getElementById('inference-latency')) {
+                        document.getElementById('inference-latency').innerText = health.inference_latency_ms;
+                    }
+                    if (document.getElementById('memory-usage')) {
+                        document.getElementById('memory-usage').innerText = health.memory_usage_mb;
+                    }
+                }
+            } catch (healthErr) {
+                console.warn('System health poll warning:', healthErr.message);
             }
         }
 
@@ -278,23 +369,16 @@ async function fetchLiveStep() {
 
     } catch (error) {
         console.error("❌ Backend Error:", error.message);
+        nextDelay = OFFLINE_RETRY_MS;
 
-        // Stop polling if backend is offline
-        if (APP_STATE.streamInterval) {
-            clearInterval(APP_STATE.streamInterval);
-            APP_STATE.streamInterval = null;
-        }
-
-        // Mark backend as offline (only show message once)
+        // Mark backend as offline (only show toast once per outage)
         if (!APP_STATE.backendOffline) {
             APP_STATE.backendOffline = true;
 
-            // Show error toast
             if (typeof showToast === 'function') {
-                showToast("❌ Backend server stopped. Please restart the server.", "error");
+                showToast("❌ Backend server stopped! Please restart the pump system.", "error");
             }
 
-            // Update sidebar status to show offline
             const streamStatus = document.getElementById('sidebar-stream-status');
             const mlStatus = document.getElementById('sidebar-ml-status');
             if (streamStatus) {
@@ -306,12 +390,16 @@ async function fetchLiveStep() {
                 mlStatus.className = 'status-critical';
             }
 
-            console.log("🛑 Data streaming stopped - Backend server is offline");
-            console.log("💡 To resume: Restart the backend server and refresh the page (Ctrl+F5)");
+            console.log("🛑 Backend server unreachable - retrying automatically every 3s");
         }
 
         APP_STATE.systemState = "OFFLINE";
         updateViewComponents();
+    } finally {
+        APP_STATE.isFetchingStep = false;
+        if (APP_STATE.systemState !== 'COMPLETED' && APP_STATE.isPlaying) {
+            scheduleNextPoll(nextDelay);
+        }
     }
 }
 
@@ -361,9 +449,17 @@ function updateMLStats(newData) {
 // ------------------------------------------------------------------
 
 async function fetchDatasetInfo() {
+    if (APP_STATE.isFetchingDatasetInfo) return;
+    APP_STATE.isFetchingDatasetInfo = true;
     try {
-        const response = await fetch('/api/dataset-info');
-        if (!response.ok) return;
+        const response = await fetch(apiUrl('/api/dataset-info'));
+        if (!response.ok) {
+            if (APP_STATE.dataset.filename === 'Loading...') {
+                APP_STATE.dataset.filename = 'Unavailable (Backend Offline)';
+                updateDatasetInfoDisplay();
+            }
+            return;
+        }
 
         const info = await response.json();
         APP_STATE.dataset = {
@@ -373,11 +469,20 @@ async function fetchDatasetInfo() {
             lastProcessedTime: info.last_processed_time,
             currentRecord: info.current_record
         };
+        if (info.total_records) {
+            ML_STATE.totalRecords = info.total_records;
+        }
 
         // Update dataset info display if visible
         updateDatasetInfoDisplay();
     } catch (error) {
         console.error('Error fetching dataset info:', error);
+        if (APP_STATE.dataset.filename === 'Loading...') {
+            APP_STATE.dataset.filename = 'Unavailable (Backend Offline)';
+            updateDatasetInfoDisplay();
+        }
+    } finally {
+        APP_STATE.isFetchingDatasetInfo = false;
     }
 }
 
@@ -390,7 +495,7 @@ async function reloadDataset() {
     showLoadingOverlay('Reloading dataset...');
 
     try {
-        const response = await fetch('/api/admin/reload-dataset', {
+        const response = await fetch(apiUrl('/api/admin/reload-dataset'), {
             method: 'POST'
         });
 
@@ -398,8 +503,10 @@ async function reloadDataset() {
 
         if (response.ok && result.success) {
             showToast(`✅ Dataset reloaded: ${result.filename} (${result.total_records} records)`, 'success');
+            APP_STATE.data = [];
+            APP_STATE.systemState = 'INITIALIZING';
             await fetchDatasetInfo();
-            // Refresh the current view
+            startLiveStreaming();
             updateViewComponents();
         } else {
             showToast(`❌ Reload failed: ${result.error || 'Unknown error'}`, 'error');
@@ -437,7 +544,7 @@ async function uploadNewDataset() {
     formData.append('file', file);
 
     try {
-        const response = await fetch('/api/admin/upload-data', {
+        const response = await fetch(apiUrl('/api/admin/upload-data'), {
             method: 'POST',
             body: formData
         });
@@ -446,10 +553,12 @@ async function uploadNewDataset() {
 
         if (response.ok && result.success) {
             showToast(`✅ Dataset uploaded: ${result.filename} (${result.total_records} records)`, 'success');
+            APP_STATE.data = [];
+            APP_STATE.systemState = 'INITIALIZING';
             await fetchDatasetInfo();
             // Clear file input
             fileInput.value = '';
-            // Refresh the current view
+            startLiveStreaming();
             updateViewComponents();
         } else {
             showToast(`❌ Upload failed: ${result.error || 'Unknown error'}`, 'error');
@@ -538,7 +647,7 @@ async function resetCounters() {
     showLoadingOverlay('Resetting counters...');
 
     try {
-        const response = await fetch('/api/admin/reset-counters', {
+        const response = await fetch(apiUrl('/api/admin/reset-counters'), {
             method: 'POST'
         });
 
@@ -546,7 +655,10 @@ async function resetCounters() {
 
         if (response.ok && result.success) {
             showToast('✅ Counters reset successfully', 'success');
+            APP_STATE.data = [];
+            APP_STATE.systemState = 'INITIALIZING';
             await fetchDatasetInfo();
+            startLiveStreaming();
             updateViewComponents();
         } else {
             showToast('❌ Reset failed', 'error');
@@ -1144,7 +1256,7 @@ function updatePlantHeadView(data) {
     const elSummary = document.getElementById('ph-executive-summary');
     if (elSummary) {
         if (APP_STATE.systemState === 'COMPLETED') {
-            elSummary.innerHTML = `🏁 Dataset replay completed (1000/1000). System state is frozen at final audit point.`;
+            elSummary.innerHTML = `🏁 Dataset replay completed (${ML_STATE.recordNumber}/${ML_STATE.totalRecords}). System state is frozen at final audit point.`;
         } else if (ML_STATE.riskLevel === 'LEARNING') {
             elSummary.innerHTML = `System in warm-up phase. Tracking [Record: ${ML_STATE.recordNumber} / ${ML_STATE.totalRecords}]. No critical risk detected yet.`;
         } else if (ML_STATE.riskLevel === 'CRITICAL') {
@@ -1571,7 +1683,7 @@ function updateAdminView(data) {
         flowHealth.innerHTML = `
             <div class="row-between py-2 border-bottom">
                 <span class="text-muted">Dataset</span>
-                <strong class="text-white">${ML_STATE.totalRecords === 1000 ? 'pump_sensor_sequence_1000_records.csv' : 'Industrial Dataset'}</strong>
+                <strong class="text-white">${APP_STATE.dataset.filename || 'pump_sensor_data_2000_anomaly.csv'}</strong>
             </div>
             <div class="row-between py-2 border-bottom">
                 <span class="text-muted">Records</span>
@@ -1957,8 +2069,8 @@ function handleUserMessage() {
     input.value = '';
 
     // Generate AI Response
-    setTimeout(() => {
-        const response = generateAIResponse(msg);
+    setTimeout(async () => {
+        const response = await generateAIResponse(msg);
         history.innerHTML += `<div class="msg ai">${response}</div>`;
         history.scrollTop = history.scrollHeight;
     }, 600);
@@ -2084,7 +2196,7 @@ async function handleCreateAlert(query) {
 
     // Simulate API Call
     try {
-        await fetch('/api/v1/alerts', {
+        const response = await fetch(apiUrl('/api/v1/alerts'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -2093,6 +2205,9 @@ async function handleCreateAlert(query) {
                 role: APP_STATE.currentRole
             })
         });
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
         return "✅ Alert Created. I will monitor this condition and notify you if it is triggered.";
     } catch (e) {
         return "❌ Failed to create alert. Please try again. (Ensure Backend is running).";
@@ -2205,7 +2320,7 @@ function generateAdminResponse(intent, ctx) {
     if (intent === "FINANCIAL" || intent === "SYSTEM_DIAGNOSTICS" || intent === "STATUS_CHECK" || intent === "GENERAL") {
         return `**System Diagnostic Report**:\n` +
             `- Data Stream: Active (${ctx.lastSync})\n` +
-            `- Exposed API: http://localhost:5000/api/v1/data\n` +
+            `- Exposed API: ${API_BASE_URL || window.location.origin}/api/live-data\n` +
             `- Integrity Check: PASS\n\n` +
             `The dashboard is accurately reflecting the underlying sensor data. Users can access raw data via the API endpoint above.`;
     }
